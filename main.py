@@ -1,10 +1,12 @@
 # Ledger Shield — BTC Ledger (agent-fun/btc-ledger/v1) entry.
 #
-# Strategy (see STRATEGY.md): regime-gated dip buying plus a confirmed-breakout path on ETH/SOL/RAY vs BTC,
-# small fixed size (20% of holdings), a layered drawdown brake (tighten at 0.8% equity drawdown, freeze and
-# liquidate at 1.5%), staged take-profits with a trailing profit lock, and a forced activity trade so the
-# entry always owns at least one filled trade. The score is final BTC x (1 - worst drawdown), so the brake,
-# not the entries, is the core of the design.
+# Strategy (see STRATEGY.md): regime-gated dip buying on ETH/SOL/RAY vs BTC, small fixed
+# size (20% of holdings), a layered drawdown brake that reads each candle's low (tighten at
+# 0.8%, freeze and liquidate at 1.2% on the low reading), a hard per-position stop, staged
+# take-profits with a trailing profit lock, and a conditioned forced activity trade so the
+# entry always owns at least one filled trade. (A breakout entry path was tested and
+# removed: it was the largest source of loss on the practice window.) The score is final
+# BTC x (1 - worst drawdown), so the brake, not the entries, is the core of the design.
 #
 # The bot receives no balance feedback, so it keeps an exact integer replica of the house ledger: BTC balance,
 # positions, and orders pending their fill at the next candle's open, all in pBTC (10^-12 BTC) with the same
@@ -23,27 +25,33 @@ BASE_PCT = 20            # every opening is 20% of total holdings (the minimum t
 MAX_POSITIONS = 2        # open positions (incl. pending buys) across assets
 MAX_EXPOSURE_PCT = 50    # positions + pending spends never exceed 50% of holdings
 
-# Drawdown brake, in basis points of equity from its running peak (step closes).
+# Drawdown brake, in basis points of equity from its running peak. The brake reads the
+# drawdown marked at each candle's LOW (the widest the ratio was inside the candle), not
+# the close: the close-only reading understates the excursion, and a liquidation decided
+# now fills at the next open, which can gap. Freezing at 1.2% on the low reading keeps the
+# realized close-based drawdown at or under 1.5%.
 DD_TIGHTEN_BPS = 80      # 0.8%: entries tighten, no adds
-DD_FREEZE_BPS = 150      # 1.5%: liquidate everything, no new entries
-DD_RECOVER_BPS = 50      # frozen until drawdown is back within 0.5% of the peak ...
-FREEZE_STEPS = 48        # ... or 48 steps pass and a confirmed breakout appears
+DD_FREEZE_BPS = 120      # 1.2% on the low reading: liquidate everything, no new entries
+DD_RECOVER_BPS = 50      # frozen until the close-based drawdown is back within 0.5%
+STOP_LOSS_BPS = 80       # hard stop: a position down 0.8% from its average entry is closed
 
 DIP_NORMAL = 995         # dip trigger: close <= EMA-24 * 0.995
 DIP_TIGHT = 992          # in tighten mode: close <= EMA-24 * 0.992
-REGIME_OK = 997          # not bearish: close >= EMA-96 * 0.997
+REGIME_OK = 1000         # not bearish: close >= EMA-96 (strict; a 0.3% tolerance bled in testing)
 REGIME_STOP = 995        # regime stop: close < EMA-96 * 0.995
 
 TP1_BPS = 150            # +1.5% position gain: sell about half the position
 TP2_BPS = 300            # +3.0%: sell the rest (whole position)
 TRAIL_MIN_BPS = 200      # trailing lock arms at +2.0% peak gain ...
-TRAIL_KEEP = 3           # ... and sells when the gain falls to 3/5 of its peak (40% giveback)
-TRAIL_OF = 5
+TRAIL_KEEP = 3           # ... and sells when the gain falls to 3/4 of its peak (25% giveback;
+TRAIL_OF = 4             #  backtested against 40% giveback — 25% scored better, less churn)
 ADD_GAIN_BPS = 100       # one add of +20% once a position is up +1.0%
 TIME_STOP_STEPS = 96     # 24 h without +0.5% gain: close the position
 TIME_STOP_GAIN_BPS = 50
 
 ACTIVITY_STEP = 24       # if no filled trade by this step, force one minimum-size buy
+ACTIVITY_HARD_STEP = 48  # until this step a forced buy waits for a non-steep asset
+STEEP_BPS = 8            # EMA-96 down 0.8% over 24 candles = steep downtrend, no forced buy
 LAST_ORDER_STEP = 280    # no new orders at or after this step (they could not be managed before the end)
 
 HOLD = {"action": "hold"}
@@ -54,13 +62,14 @@ def value(qty, price):
 
 
 class Asset:
-    __slots__ = ("closes", "ema24", "ema96", "avg_gain", "avg_loss", "qty", "avg_entry",
+    __slots__ = ("closes", "ema24", "ema96", "ema96_hist", "avg_gain", "avg_loss", "qty", "avg_entry",
                  "entry_step", "peak_gain_bps", "tp1_done", "added", "pending")
 
     def __init__(self):
         self.closes = []
         self.ema24 = None
         self.ema96 = None
+        self.ema96_hist = []
         self.avg_gain = 0
         self.avg_loss = 0
         self.qty = 0
@@ -76,6 +85,7 @@ class Bot:
     def __init__(self):
         self.assets = {a: Asset() for a in ASSETS}
         self.last_close = {}
+        self.cur_lows = {}
         self.balance = START
         self.current_t = None
         self.step = -1          # index of the step being answered (0-based)
@@ -127,12 +137,21 @@ class Bot:
             dd = (self.peak_equity - e) * 10000 // self.peak_equity
             if dd > self.worst_dd_bps:
                 self.worst_dd_bps = dd
-            if self.frozen:
-                if dd <= DD_RECOVER_BPS:
-                    self.frozen = False
-            elif dd >= DD_FREEZE_BPS:
-                self.frozen = True
-                self.freeze_step = self.step + 1
+            if self.frozen and dd <= DD_RECOVER_BPS:
+                self.frozen = False
+
+    def dd_low_bps(self):
+        """Current drawdown in bps with positions marked at this step's lows where the
+        candle has been seen, else at the latest close. The brake reads this, not the
+        close-only figure: it sees the excursion while it is happening."""
+        e = self.balance
+        for a in ASSETS:
+            q = self.assets[a].qty
+            if q:
+                e += value(q, self.cur_lows.get(a, self.last_close[a]))
+        if self.peak_equity <= 0 or e >= self.peak_equity:
+            return 0
+        return (self.peak_equity - e) * 10000 // self.peak_equity
 
     def apply_pending(self, st, t, open_):
         """Fill or kill the asset's pending order at this candle's open."""
@@ -184,6 +203,7 @@ class Bot:
         else:
             st.ema24 = (2 * close + 23 * st.ema24) // 25
             st.ema96 = (2 * close + 95 * st.ema96) // 97
+        st.ema96_hist.append(st.ema96)
         if prev is not None:
             diff = close - prev
             gain = diff if diff > 0 else 0
@@ -213,11 +233,18 @@ class Bot:
         return False
 
     def breakout_signal(self, st, close):
-        if len(st.closes) < 25:
+        # Disabled in the final configuration: on the practice window the breakout path
+        # was the largest single source of loss (buying local highs that reversed) and
+        # tripled the drawdown. Kept as a stub so the entry logic stays explicit.
+        return False
+
+    def steep_down(self, st):
+        """EMA-96 fell at least STEEP_BPS percent over the last 24 candles: a steep
+        downtrend, where a forced or fresh dip buy is falling-knife exposure."""
+        h = st.ema96_hist
+        if len(h) < 25:
             return False
-        if close < st.ema96:  # confirmed means in a bull regime, not merely not-bearish
-            return False
-        return close > max(st.closes[-25:-1])
+        return h[-1] * 1000 < h[-25] * (1000 - STEEP_BPS)
 
     def roc(self, a):
         st = self.assets[a]
@@ -228,7 +255,7 @@ class Bot:
 
     # ---------- decisions ----------
 
-    def decide(self, asset, t, open_, close):
+    def decide(self, asset, t, open_, low, close):
         st = self.assets[asset]
         if self.current_t is None:
             self.current_t = t
@@ -237,6 +264,7 @@ class Bot:
             self.finalize_step()
             self.current_t = t
             self.step += 1
+            self.cur_lows = {}
             # Orders decided two or more steps ago whose asset never showed are dead; drop them.
             for a in ASSETS:
                 p = self.assets[a].pending
@@ -244,7 +272,16 @@ class Bot:
                     self.assets[a].pending = None
         self.apply_pending(st, t, open_)
         self.last_close[asset] = close
+        self.cur_lows[asset] = low
         self.update_indicators(st, close)
+
+        # The brake reads the low-marked drawdown, checked on every line: at 1.2% the
+        # freeze lands early enough that the next-open fill gap keeps the realized
+        # close-based drawdown at or under 1.5%.
+        dd_now = self.dd_low_bps()
+        if not self.frozen and dd_now >= DD_FREEZE_BPS:
+            self.frozen = True
+            self.freeze_step = self.step
 
         if st.qty > 0:
             gain_bps = close * 10000 // st.avg_entry - 10000
@@ -254,12 +291,14 @@ class Bot:
             gain_bps = 0
 
         e = self.holdings()
-        tight = self.worst_dd_bps >= DD_TIGHTEN_BPS
+        tight = dd_now >= DD_TIGHTEN_BPS
 
         # --- exits first ---
         if st.qty > 0:
             sell_all = False
             if self.frozen:
+                sell_all = True
+            elif gain_bps <= -STOP_LOSS_BPS:
                 sell_all = True
             elif len(st.closes) >= 24 and close * 1000 < st.ema96 * REGIME_STOP:
                 sell_all = True
@@ -304,30 +343,37 @@ class Bot:
             return HOLD
 
         if self.frozen:
-            # The only way back in while frozen: 48 steps gone and a confirmed breakout on this asset.
-            if self.step - self.freeze_step >= FREEZE_STEPS and self.breakout_signal(st, close):
-                self.frozen = False
-                st.pending = ("buy", t, self.step, spend)
-                return {"action": "buy", "pct": BASE_PCT}
+            # No way back in while frozen except the close-based recovery check in
+            # finalize_step: a frozen bot that could re-enter on a signal would re-arm
+            # the same exposure that caused the freeze.
             return HOLD
 
         # Activity gate: no filled trade yet and none on its way — force one minimum buy on the
-        # strongest non-bearish asset (strongest overall if every asset is bearish).
+        # strongest asset (relative strength vs BTC is the ratio's own ROC, prices are quoted
+        # in BTC) whose regime is not bearish AND whose EMA-96 is not in a steep downtrend.
+        # Until ACTIVITY_HARD_STEP, if every candidate is steep, the forced buy waits for a
+        # later step instead of taking falling-knife exposure with no signal behind it.
         if self.filled_trades == 0 and self.pending_spends() == 0 and self.step >= ACTIVITY_STEP:
-            target = None
-            target_pair = None
-            fallback = None
-            fallback_pair = None
+            best_clean = None
+            best_nonbearish = None
+            best_any = None
+            pairs = {}
             for a in ASSETS:
                 r = self.roc(a)
                 if r is None:
                     continue
-                if fallback is None or r[0] * fallback_pair[1] > fallback_pair[0] * r[1]:
-                    fallback, fallback_pair = a, r
+                pairs[a] = r
+                if best_any is None or r[0] * pairs[best_any][1] > pairs[best_any][0] * r[1]:
+                    best_any = a
                 if not self.bearish(self.assets[a], self.last_close[a]):
-                    if target is None or r[0] * target_pair[1] > target_pair[0] * r[1]:
-                        target, target_pair = a, r
-            chosen = target if target is not None else fallback
+                    if best_nonbearish is None or r[0] * pairs[best_nonbearish][1] > pairs[best_nonbearish][0] * r[1]:
+                        best_nonbearish = a
+                    if not self.steep_down(self.assets[a]):
+                        if best_clean is None or r[0] * pairs[best_clean][1] > pairs[best_clean][0] * r[1]:
+                            best_clean = a
+            chosen = best_clean
+            if chosen is None and self.step >= ACTIVITY_HARD_STEP:
+                chosen = best_nonbearish if best_nonbearish is not None else best_any
             if chosen == asset:
                 st.pending = ("buy", t, self.step, spend)
                 return {"action": "buy", "pct": BASE_PCT}
@@ -356,12 +402,12 @@ def parse(line):
     if asset not in ASSETS or type(t) is not int:
         return None
     vals = []
-    for k in ("open", "close"):
+    for k in ("open", "low", "close"):
         v = c.get(k)
         if not (isinstance(v, str) and v.isascii() and v.isdigit()) or len(v) > 20:
             return None
         vals.append(int(v))
-    return asset, t, vals[0], vals[1]
+    return asset, t, vals[0], vals[1], vals[2]
 
 
 def main():
